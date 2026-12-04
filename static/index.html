@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>MemPeek — live call-stack visualization</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>MemPeek <span id="target"></span></h1>
+    <div class="badges">
+      <span id="wsbadge" class="badge warn">connecting…</span>
+      <span id="statebadge" class="badge">–</span>
+      <span id="seqbadge" class="badge"></span>
+      <span id="flashbadge" class="badge err" hidden></span>
+    </div>
+  </header>
+
+  <div id="controls">
+    <button id="btn-continue" title="Run to next breakpoint / exit (c)">▶ Continue</button>
+    <button id="btn-run" title="Re-run the program from the start (r)">↻ Re-run</button>
+    <button id="btn-step" title="Step into, one instruction (s)">⤵ Step Into</button>
+    <button id="btn-next" title="Step over, one instruction (n)">⤴ Step Over</button>
+    <span class="sep"></span>
+    <input id="bp-input" placeholder="break at symbol…" size="18">
+    <button id="btn-break" title="Add breakpoint at symbol">Break</button>
+    <span class="sep"></span>
+    <label class="toggle" title="Automatic stepping (line level)">
+      <input type="checkbox" id="auto-toggle"> Auto
+    </label>
+    <label class="slider" title="Auto-step delay">
+      speed <input type="range" id="speed" min="50" max="2000" step="50" value="400">
+      <span id="speed-val">400ms</span>
+    </label>
+    <button id="btn-pause" title="Suspend auto mode (space)">⏸ Pause</button>
+    <span class="sep"></span>
+    <button id="btn-quit" title="Terminate the session">■ Quit</button>
+  </div>
+
+  <main>
+    <div id="leftarea">
+      <div id="toprow">
+        <aside id="srcpanel">
+          <h2>
+            <span class="viewtoggle" role="group" aria-label="code view">
+              <button id="view-src" class="active">Source</button><button id="view-asm">Assembly</button>
+            </span>
+            <span id="srcname">—</span>
+          </h2>
+          <div id="srclist"></div>
+        </aside>
+        <div class="splitter" id="split-code" title="drag to resize"></div>
+        <section id="frames"></section>
+      </div>
+      <div class="splitter-h" id="split-console" title="drag to resize"></div>
+      <section id="conpanel">
+        <div id="conhead">
+          <h2>console <span class="hint">gdb results · program output</span></h2>
+          <button id="con-clear" title="Clear the console">Clear</button>
+        </div>
+        <div id="conout"></div>
+        <div id="conbar">
+          <span class="viewtoggle" role="group" aria-label="input target">
+            <button id="con-mode-gdb" class="active" title="Send GDB commands">GDB</button><button id="con-mode-stdin" title="Send text to the program's standard input">Program input</button>
+          </span>
+          <input id="conin" placeholder="gdb command… (Enter to run, ↑/↓ history)" autocomplete="off" spellcheck="false" disabled>
+          <button id="con-eof" title="Send end-of-file (Ctrl-D) to the program" hidden disabled>EOF</button>
+        </div>
+      </section>
+    </div>
+    <div class="splitter" id="split-frames" title="drag to resize"></div>
+    <div id="rightcol">
+      <aside id="mempanel">
+        <h2>stack memory <span id="memtitle"></span></h2>
+        <div id="memlegend">
+          <span class="mchip"><i class="mk-rip"></i>RIP</span>
+          <span class="mchip"><i class="mk-rbp"></i>RBP</span>
+          <span class="mchip"><i class="mk-canary"></i>canary</span>
+          <span class="mchip"><i class="mk-v0"></i>vars</span>
+        </div>
+        <div id="memmap"></div>
+      </aside>
+      <div class="splitter-h" id="split-regs" title="drag to resize"></div>
+      <aside id="regpanel">
+        <h2>registers <span id="flagsline"></span></h2>
+        <div id="regs"></div>
+      </aside>
+    </div>
+  </main>
+
+
+  <footer>
+    x86-64 · RIP = instruction pointer · RBP = frame base · RSP = stack top ·
+    args arrive in SysV ABI registers (rdi, rsi, rdx, rcx, r8, r9)
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
