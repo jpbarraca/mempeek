@@ -38,7 +38,7 @@ function connect() {
     scheduleReconnect();
     return;
   }
-  ws.onopen = () => { backoff = 500; everOpened = true; failures = 0; setBadge($("wsbadge"), "connected", "ok"); updateConInput(); };
+  ws.onopen = () => { backoff = 500; everOpened = true; failures = 0; setBadge($("wsbadge"), "connected", "ok"); updateConInput(); send("heapview", { on: true }); };
   ws.onclose = () => {
     setBadge($("wsbadge"), "disconnected", "err");
     ws = null;
@@ -105,6 +105,7 @@ function onSnapshot(snap) {
   markSel();
   renderMem(snap);
   renderRegs(snap, prev);
+  renderHeap(snap, prev);
 }
 
 const REG_ORDER = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
@@ -434,6 +435,7 @@ function table(kind, rows, prevRows) {
     const v = document.createElement("span");
     v.className = "vvalue" + (r.name in prevMap && prevMap[r.name] !== r.value ? " changed" : "");
     v.textContent = r.value;
+    if (r.heap_chunk) v.appendChild(heapBadge(r.heap_chunk));
     const l = document.createElement("span"); l.className = "vloc"; l.textContent = r.loc;
     row.append(n, t, v, l);
     wrap.appendChild(row);
@@ -522,6 +524,177 @@ function wireControls() {
 }
 
 /* ------------------------------------------------------------------ */
+/* stack | heap tabs and the heap view                                 */
+/* ------------------------------------------------------------------ */
+const VIEW_KEY = "mempeek.view";
+let view = localStorage.getItem(VIEW_KEY) === "heap" ? "heap" : "stack";
+let selChunk = null;           // chunk address selected in the heap view
+
+function setView(v) {
+  view = v === "heap" ? "heap" : "stack";
+  try { localStorage.setItem(VIEW_KEY, view); } catch (e) {}
+  $("stackview").hidden = view !== "stack";
+  $("heapview").hidden = view !== "heap";
+  $("tab-stack").classList.toggle("active", view === "stack");
+  $("tab-heap").classList.toggle("active", view === "heap");
+  $("tab-stack").setAttribute("aria-selected", view === "stack");
+  $("tab-heap").setAttribute("aria-selected", view === "heap");
+  if (view === "heap" && lastSnap) renderHeap(lastSnap, null);
+}
+
+function wireTabs() {
+  $("tab-stack").addEventListener("click", () => setView("stack"));
+  $("tab-heap").addEventListener("click", () => setView("heap"));
+  setView(view);
+}
+
+function heapBadge(chunk) {
+  const b = document.createElement("span");
+  b.className = "heapbadge";
+  b.textContent = "heap";
+  b.title = "pointer into the heap chunk at " + chunk + " — click to inspect";
+  b.addEventListener("click", () => selectChunk(chunk));
+  return b;
+}
+
+function selectChunk(addr) {
+  selChunk = addr;
+  setView("heap");
+  const el = document.querySelector(`.chunk[data-addr="${addr}"]`);
+  markChunk();
+  if (el) el.scrollIntoView({ block: "center" });
+}
+
+function markChunk() {
+  document.querySelectorAll("#chunklist .chunk").forEach(
+    (c) => c.classList.toggle("sel", c.dataset.addr === selChunk));
+}
+
+const hexAscii = (h) => hexBytes(h).map((b) => {
+  const c = parseInt(b, 16);
+  return c >= 32 && c < 127 ? String.fromCharCode(c) : ".";
+}).join("");
+
+function chunkRow(c, pc) {
+  const row = document.createElement("div");
+  row.className = "chunk st-" + c.state;
+  row.dataset.addr = c.addr;
+  if (!pc || pc.state !== c.state || pc.size !== c.size) row.classList.add("changed");
+  const head = document.createElement("div");
+  head.className = "chead";
+  const a = document.createElement("span"); a.className = "caddr"; a.textContent = c.addr;
+  const z = document.createElement("span"); z.className = "csize";
+  z.textContent = "0x" + c.size.toString(16);
+  const st = document.createElement("span"); st.className = "cstate st-" + c.state;
+  st.textContent = c.state === "tcache-struct" ? "tcache struct" : c.state;
+  head.append(a, z, st);
+  row.appendChild(head);
+  if (c.data) {
+    const d = document.createElement("div");
+    d.className = "cdata";
+    d.textContent = hexBytes(c.data).join(" ") + "  " + hexAscii(c.data);
+    row.appendChild(d);
+  }
+  if (c.refs && c.refs.length) {
+    const r = document.createElement("div");
+    r.className = "crefs";
+    r.textContent = "← " + c.refs.map((x) => x.frame ? `${x.frame}: ${x.name}` : x.name).join(", ");
+    row.appendChild(r);
+  }
+  row.addEventListener("click", () => { selChunk = c.addr; markChunk(); });
+  return row;
+}
+
+function chain(label, addrs, size) {
+  const wrap = document.createElement("div");
+  wrap.className = "hchain";
+  const l = document.createElement("span");
+  l.className = "hl";
+  l.textContent = label;
+  wrap.appendChild(l);
+  addrs.forEach((a, i) => {
+    if (i) wrap.appendChild(document.createTextNode("→"));
+    const k = document.createElement("span");
+    k.className = "hlink";
+    k.textContent = a;
+    k.addEventListener("click", () => selectChunk(a));
+    wrap.appendChild(k);
+  });
+  return wrap;
+}
+
+function infoSection(title, ...kids) {
+  const sec = document.createElement("div");
+  sec.className = "hinfo-sec";
+  const h = document.createElement("h3");
+  h.textContent = title;
+  sec.append(h, ...kids);
+  return sec;
+}
+
+function kv(k, v) {
+  const row = document.createElement("div");
+  row.className = "hkv";
+  const a = document.createElement("span"); a.className = "k"; a.textContent = k;
+  const b = document.createElement("span"); b.textContent = v;
+  row.append(a, b);
+  return row;
+}
+
+const hsz = (n) => "0x" + n.toString(16);
+
+function renderHeap(snap, prev) {
+  if (view !== "heap") return;       // the Stack tab pays nothing for it
+  const list = $("chunklist"), info = $("heapinfo");
+  const hp = snap.heap;
+  const note = (text) => {
+    const n = document.createElement("div");
+    n.className = "hnote";
+    n.textContent = text;
+    return n;
+  };
+  if (!hp) {
+    $("heaptitle").textContent = "";
+    list.replaceChildren(note(snap.stop_reason === "exited" ? "program exited" : "waiting for heap data…"));
+    info.replaceChildren();
+    return;
+  }
+  $("heaptitle").textContent = hp.range ? `${hp.range[0]} – ${hp.range[1]}` : "";
+  if (!hp.range) {
+    list.replaceChildren(note(hp.note || "no heap yet"));
+    info.replaceChildren();
+    return;
+  }
+  const before = {};
+  if (prev && prev.heap) prev.heap.chunks.forEach((c) => { before[c.addr] = c; });
+  const havePrev = !!(prev && prev.heap && prev.heap.range);
+  list.replaceChildren(...hp.chunks.map((c) => chunkRow(c, havePrev ? before[c.addr] || null : c)));
+  markChunk();
+
+  const secs = [];
+  const sm = hp.summary || {};
+  secs.push(infoSection("arena",
+    kv("heap", `${hp.range[0]} – ${hp.range[1]}`),
+    kv("arena", hp.arena || "not found"),
+    kv("top", hp.top ? `${hp.top.addr}  size ${hsz(hp.top.size)}` : "—"),
+    kv("in use", `${sm.inuse_bytes || 0} bytes`),
+    kv("free", `${sm.free_bytes || 0} bytes`),
+    kv("chunks", String(sm.chunks || 0) + (sm.truncated ? " (truncated)" : ""))));
+  if (hp.note) secs.push(infoSection("note", note(hp.note)));
+  const tc = hp.tcache || [];
+  secs.push(infoSection("tcache", ...(tc.length
+    ? tc.map((b) => chain(`${hsz(b.size)} ×${b.count}`, b.chunks)) : [note("empty")])));
+  const bins = hp.bins || {};
+  const group = (title, lst, labelOf) => infoSection(title, ...(lst && lst.length
+    ? lst.map((b) => chain(labelOf(b), b.chunks)) : [note("empty")]));
+  secs.push(group("fastbins", bins.fast, (b) => hsz(b.size)));
+  secs.push(group("unsorted", bins.unsorted, () => "unsorted"));
+  secs.push(group("small bins", bins.small, (b) => hsz(b.size)));
+  secs.push(group("large bins", bins.large, () => "large"));
+  info.replaceChildren(...secs);
+}
+
+/* ------------------------------------------------------------------ */
 /* resizable columns                                                  */
 /* ------------------------------------------------------------------ */
 const COL_KEY = "mempeek.cols";
@@ -545,32 +718,36 @@ function wireSplitters() {
   applyCols(cols);
   const main = document.querySelector("main");
   const widthOf = (id) => $(id).getBoundingClientRect().width;
-  [["split-code", "code", "srcpanel", "frames"], ["split-frames", "frames", "frames", "code"]]
-    .forEach(([sid, key, elId, otherKey]) => {
-      const sp = $(sid);
-      sp.addEventListener("pointerdown", (ev) => {
-        ev.preventDefault();
-        sp.setPointerCapture(ev.pointerId);
-        sp.classList.add("drag");
-        document.body.classList.add("resizing");
-        const x0 = ev.clientX, w0 = widthOf(elId);
-        const otherId = otherKey === "code" ? "srcpanel" : "frames";
-        const move = (e) => {
-          const max = main.getBoundingClientRect().width - MEM_MIN - 2 * SPLIT_W - widthOf(otherId);
-          cols[key] = Math.round(Math.max(COL_MIN[key], Math.min(max, w0 + e.clientX - x0)));
-          applyCols(cols);
-        };
-        const up = () => {
-          sp.classList.remove("drag");
-          document.body.classList.remove("resizing");
-          sp.removeEventListener("pointermove", move);
-          sp.removeEventListener("pointerup", up);
-          try { localStorage.setItem(COL_KEY, JSON.stringify(cols)); } catch (e) {}
-        };
-        sp.addEventListener("pointermove", move);
-        sp.addEventListener("pointerup", up);
-      });
+  // [splitter, panel it resizes, key, panel that must keep room]
+  const defs = [
+    ["split-code", "leftarea", "code", () => (cols.frames || 440) + MEM_MIN + SPLIT_W, () => main],
+    ["split-frames", "frames", "frames", () => MEM_MIN, () => $("rightarea")],
+    ["split-heap", "heapmap", "frames", () => MEM_MIN, () => $("rightarea")],
+  ];
+  defs.forEach(([sid, elId, key, reserve, boxOf]) => {
+    const sp = $(sid);
+    sp.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      sp.setPointerCapture(ev.pointerId);
+      sp.classList.add("drag");
+      document.body.classList.add("resizing");
+      const x0 = ev.clientX, w0 = widthOf(elId);
+      const move = (e) => {
+        const max = boxOf().getBoundingClientRect().width - reserve() - 2 * SPLIT_W;
+        cols[key] = Math.round(Math.max(COL_MIN[key], Math.min(max, w0 + e.clientX - x0)));
+        applyCols(cols);
+      };
+      const up = () => {
+        sp.classList.remove("drag");
+        document.body.classList.remove("resizing");
+        sp.removeEventListener("pointermove", move);
+        sp.removeEventListener("pointerup", up);
+        try { localStorage.setItem(COL_KEY, JSON.stringify(cols)); } catch (e) {}
+      };
+      sp.addEventListener("pointermove", move);
+      sp.addEventListener("pointerup", up);
     });
+  });
 }
 
 /* Horizontal splitter above a bottom panel: dragging up grows the panel. */
@@ -606,6 +783,7 @@ function wireRegSplitter() {
 }
 
 wireControls();
+wireTabs();
 wireConsole();
 wireSplitters();
 wireRegSplitter();

@@ -61,12 +61,17 @@ build() {  # build OUT SRC [gcc flags...]
     gcc -g -O0 -fno-omit-frame-pointer "$@" "$src" -o "$out"
   fi
 }
-for demo in demo_simple demo_recurse demo_structs demo_swap demo_chatty demo_input; do
+for demo in demo_simple demo_recurse demo_structs demo_swap demo_chatty demo_input demo_heap demo_uaf \
+            demo_heap_overflow; do
   build "bin/$demo" "tests/$demo.c" -fstack-protector-strong
 done
 # same source with and without a stack canary, for the overflow walkthrough
 build bin/demo_overflow        tests/demo_overflow.c -fno-stack-protector
 build bin/demo_overflow_canary tests/demo_overflow.c -fstack-protector-all
+# demo_double_free: glibc's own tcache-key check would otherwise abort it
+# before the Heap tab can show the corruption
+build bin/demo_double_free tests/demo_double_free.c -fstack-protector-strong -DMEMPEEK_ALLOW_DOUBLE_FREE
+build bin/demo_fastbin_dup tests/demo_fastbin_dup.c -fstack-protector-strong
 
 # ---- target ------------------------------------------------------------------
 TARGET="${1:-bin/demo_recurse}"

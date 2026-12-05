@@ -8,7 +8,7 @@ Connects to the relay server over localhost TCP (newline-delimited JSON).
 
 Emits:   hello | snapshot | state | ack | diagnostic | output
 Accepts: {"type":"command","id":...,"cmd":...,"args":{...}}
-Commands: step, next, continue, break, auto, speed, pause, quit
+Commands: step, next, continue, break, auto, speed, pause, heapview, quit
 """
 import gdb
 import json
@@ -23,6 +23,9 @@ import termios
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import heapdecode  # noqa: E402  (sibling module, decodes the glibc heap)
+
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MEMPEEK_DRIVER_PORT", "9124"))
 DELAY_MS = max(20, int(os.environ.get("MEMPEEK_DELAY_MS", "400")))
@@ -35,6 +38,8 @@ _seq = 0
 _mode = "manual"           # "manual" | "auto"
 _delay_ms = DELAY_MS
 _stop = {"breakpoints": None, "signal": None}
+_heap_on = False           # heapview: add a "heap" object to snapshots
+_heap_cache = {}           # per-process hints for heapdecode (arena address)
 
 
 def _dbg(msg):
@@ -555,6 +560,79 @@ def _snapshot_asm(frames):
     return None
 
 
+_PTR_RE = re.compile(r"\b(0x[0-9a-fA-F]+)\b")
+HEAP_REGS = ("rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
+             "r12", "r13", "r14", "r15")
+
+
+def _ptr_value(entry):
+    """Numeric value of a pointer-typed variable entry, or None."""
+    if not str(entry.get("type", "")).rstrip().endswith("*"):
+        return None
+    raw = entry.get("bytes")
+    if raw and len(raw) >= 16:
+        try:
+            return int.from_bytes(bytes.fromhex(raw[:16]), "little")
+        except ValueError:
+            return None
+    m = _PTR_RE.search(str(entry.get("value", "")))
+    return int(m.group(1), 16) if m else None
+
+
+def link_heap_refs(heap, frames, regs):
+    """Cross-reference stack and heap: tag values pointing into a chunk's
+    user area with `heap_chunk`, and list them as `refs` on the chunk."""
+    import bisect
+    spans = sorted((int(c["addr"], 16), c) for c in heap["chunks"]
+                   if c["state"] not in ("top", "bad", "tcache-struct"))
+    starts = [a for a, _ in spans]
+
+    def chunk_for(p):
+        if p is None:
+            return None
+        i = bisect.bisect_right(starts, p) - 1
+        if i < 0:
+            return None
+        a, c = spans[i]
+        return c if a + 0x10 <= p < a + c["size"] else None
+
+    for fr in frames:
+        for kind in ("args", "locals"):
+            for v in fr.get(kind, []):
+                c = chunk_for(_ptr_value(v))
+                if c is not None:
+                    v["heap_chunk"] = c["addr"]
+                    c.setdefault("refs", []).append(
+                        {"frame": fr["func"], "level": fr["level"], "name": v["name"]})
+    tags = {}
+    for name in HEAP_REGS:
+        try:
+            c = chunk_for(int(regs.get(name) or "", 16))
+        except ValueError:
+            continue
+        if c is not None:
+            tags[name] = c["addr"]
+            c.setdefault("refs", []).append({"frame": None, "level": None, "name": name})
+    regs["heap"] = tags
+
+
+def capture_heap(frames, regs):
+    """The snapshot's `heap` object (see heapdecode), with stack references."""
+    inf = gdb.selected_inferior()
+    if _heap_cache.get("pid") != inf.pid:
+        _heap_cache.clear()
+        _heap_cache["pid"] = inf.pid
+    try:
+        with open("/proc/%d/maps" % inf.pid) as fh:
+            maps = fh.read()
+    except Exception:
+        maps = ""
+    heap = heapdecode.decode_heap(
+        lambda a, n: bytes(inf.read_memory(a, n)), maps, _heap_cache)
+    link_heap_refs(heap, frames, regs)
+    return heap
+
+
 def snapshot(stop_reason):
     """Full backtrace snapshot; never aborts on partial reads."""
     global _seq
@@ -580,14 +658,18 @@ def snapshot(stop_reason):
         pid = gdb.selected_inferior().pid
     except Exception:
         pid = None
-    return {
+    regs = read_regs()
+    snap = {
         "type": "snapshot", "seq": _seq, "stop_reason": stop_reason, "pid": pid,
         "pc": frames[0]["rip"] if frames else None,
         "pc_sym": frames[0]["rip_sym"] if frames else None,
         "frames": frames,
         "asm": _snapshot_asm(frames),
-        "regs": read_regs(),
+        "regs": regs,
     }
+    if _heap_on and alive():
+        snap["heap"] = capture_heap(frames, regs)
+    return snap
 
 
 def bp_addrs():
@@ -811,7 +893,7 @@ def run_console(line, wire):
 # --------------------------------------------------------------------------
 def execute_cmd(cmd, args, wire):
     """Returns (ok, err, stop_reason, exited)."""
-    global _mode, _delay_ms
+    global _mode, _delay_ms, _heap_on
     args = args or {}
     if cmd in ("step", "next", "continue"):
         if not alive():
@@ -924,6 +1006,9 @@ def execute_cmd(cmd, args, wire):
         return True, None, None, False
     if cmd == "pause":
         _mode = "manual"
+        return True, None, None, False
+    if cmd == "heapview":
+        _heap_on = bool(args.get("on"))
         return True, None, None, False
     if cmd == "quit":
         return True, None, None, False
@@ -1081,6 +1166,9 @@ def main():
         if c in ("step", "next", "continue", "run"):
             wire.send(snapshot(reason))
             wire.send(state_msg("stopped"))
+        elif c == "heapview":
+            if alive():
+                wire.send(snapshot("refresh"))
         elif c in ("break", "auto", "speed", "pause"):
             wire.send(state_msg("stopped" if alive() else "exited"))
 

@@ -18,7 +18,8 @@ FAILURES = []
 
 def build_demos():
     for name in ("demo_simple", "demo_recurse", "demo_structs", "demo_swap",
-                 "demo_chatty", "demo_input"):
+                 "demo_chatty", "demo_input", "demo_heap", "demo_uaf",
+                 "demo_heap_overflow"):
         src = os.path.join(ROOT, "tests", name + ".c")
         out = os.path.join(ROOT, "bin", name)
         os.makedirs(os.path.dirname(out), exist_ok=True)

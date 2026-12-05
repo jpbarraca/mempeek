@@ -40,19 +40,15 @@
 
   <main>
     <div id="leftarea">
-      <div id="toprow">
-        <aside id="srcpanel">
-          <h2>
-            <span class="viewtoggle" role="group" aria-label="code view">
-              <button id="view-src" class="active">Source</button><button id="view-asm">Assembly</button>
-            </span>
-            <span id="srcname">—</span>
-          </h2>
-          <div id="srclist"></div>
-        </aside>
-        <div class="splitter" id="split-code" title="drag to resize"></div>
-        <section id="frames"></section>
-      </div>
+      <aside id="srcpanel">
+        <h2>
+          <span class="viewtoggle" role="group" aria-label="code view">
+            <button id="view-src" class="active">Source</button><button id="view-asm">Assembly</button>
+          </span>
+          <span id="srcname">—</span>
+        </h2>
+        <div id="srclist"></div>
+      </aside>
       <div class="splitter-h" id="split-console" title="drag to resize"></div>
       <section id="conpanel">
         <div id="conhead">
@@ -69,23 +65,54 @@
         </div>
       </section>
     </div>
-    <div class="splitter" id="split-frames" title="drag to resize"></div>
-    <div id="rightcol">
-      <aside id="mempanel">
-        <h2>stack memory <span id="memtitle"></span></h2>
-        <div id="memlegend">
-          <span class="mchip"><i class="mk-rip"></i>RIP</span>
-          <span class="mchip"><i class="mk-rbp"></i>RBP</span>
-          <span class="mchip"><i class="mk-canary"></i>canary</span>
-          <span class="mchip"><i class="mk-v0"></i>vars</span>
+    <div class="splitter" id="split-code" title="drag to resize"></div>
+    <div id="rightarea">
+      <div id="viewtabs" role="tablist" aria-label="memory view">
+        <button id="tab-stack" role="tab" class="active" title="Call frames, stack memory and registers">Stack</button>
+        <button id="tab-heap" role="tab" title="glibc heap: chunks, tcache and bins">Heap</button>
+      </div>
+      <div id="stackview" class="view">
+        <section id="frames"></section>
+        <div class="splitter" id="split-frames" title="drag to resize"></div>
+        <div id="rightcol">
+          <aside id="mempanel">
+            <h2>stack memory <span id="memtitle"></span></h2>
+            <div id="memlegend">
+              <span class="mchip"><i class="mk-rip"></i>RIP</span>
+              <span class="mchip"><i class="mk-rbp"></i>RBP</span>
+              <span class="mchip"><i class="mk-canary"></i>canary</span>
+              <span class="mchip"><i class="mk-v0"></i>vars</span>
+            </div>
+            <div id="memmap"></div>
+          </aside>
+          <div class="splitter-h" id="split-regs" title="drag to resize"></div>
+          <aside id="regpanel">
+            <h2>registers <span id="flagsline"></span></h2>
+            <div id="regs"></div>
+          </aside>
         </div>
-        <div id="memmap"></div>
-      </aside>
-      <div class="splitter-h" id="split-regs" title="drag to resize"></div>
-      <aside id="regpanel">
-        <h2>registers <span id="flagsline"></span></h2>
-        <div id="regs"></div>
-      </aside>
+      </div>
+      <div id="heapview" class="view" hidden>
+        <section id="heapmap">
+          <h2>heap chunks <span id="heaptitle"></span></h2>
+          <div id="heaplegend">
+            <span class="hchip st-inuse">in use</span>
+            <span class="hchip st-tcache">tcache</span>
+            <span class="hchip st-fastbin">fastbin</span>
+            <span class="hchip st-unsorted">unsorted</span>
+            <span class="hchip st-small">small</span>
+            <span class="hchip st-large">large</span>
+            <span class="hchip st-free">free</span>
+            <span class="hchip st-top">top</span>
+          </div>
+          <div id="chunklist"></div>
+        </section>
+        <div class="splitter" id="split-heap" title="drag to resize"></div>
+        <aside id="heapside">
+          <h2>arena &amp; bins</h2>
+          <div id="heapinfo"></div>
+        </aside>
+      </div>
     </div>
   </main>
 

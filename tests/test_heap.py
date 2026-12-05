@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Heap capture: the glibc heap decoder (synthetic memory) and the capture
+engine's `heapview` command against a real program.
+
+    python3 tests/test_heap.py
+"""
+import os
+import struct
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(ROOT, "gdb"))
+
+import heapdecode                                   # noqa: E402
+from test_snapshots import Harness, check, FAILURES  # noqa: E402
+
+HEAP_LO = 0x555555559000
+
+
+def build():
+    os.makedirs(os.path.join(ROOT, "bin"), exist_ok=True)
+    for name in ("demo_heap", "demo_uaf", "demo_heap_overflow"):
+        subprocess.run(["gcc", "-g", "-O0", "-fno-omit-frame-pointer", "-w",
+                        os.path.join(ROOT, "tests", name + ".c"),
+                        "-o", os.path.join(ROOT, "bin", name)], check=True)
+    subprocess.run(["gcc", "-g", "-O0", "-fno-omit-frame-pointer", "-w",
+                    os.path.join(ROOT, "tests", "demo_fastbin_dup.c"),
+                    "-o", os.path.join(ROOT, "bin", "demo_fastbin_dup")], check=True)
+    # glibc's own tcache-key check would otherwise abort this before the
+    # Heap tab can show the corruption
+    subprocess.run(["gcc", "-g", "-O0", "-fno-omit-frame-pointer", "-w",
+                    "-DMEMPEEK_ALLOW_DOUBLE_FREE",
+                    os.path.join(ROOT, "tests", "demo_double_free.c"),
+                    "-o", os.path.join(ROOT, "bin", "demo_double_free")], check=True)
+
+
+def fake(chunks, extra=None):
+    """Memory image: [(size, prev_inuse)] chunks from HEAP_LO, plus overrides
+    {addr: u64}. Returns (read, maps_text, hi)."""
+    img = bytearray()
+    for size, pi in chunks:
+        img += struct.pack("<QQ", 0, size | (1 if pi else 0)) + bytes(size - 16)
+    hi = HEAP_LO + (len(img) + 0xFFF & ~0xFFF)
+    img += bytes(hi - HEAP_LO - len(img))
+    for a, v in (extra or {}).items():
+        struct.pack_into("<Q", img, a - HEAP_LO, v)
+
+    def read(a, n):
+        if not (HEAP_LO <= a and a + n <= hi):
+            raise OSError("unreadable")
+        return bytes(img[a - HEAP_LO:a - HEAP_LO + n])
+    maps = "%x-%x rw-p 00000000 00:00 0 [heap]\n" % (HEAP_LO, hi)
+    return read, maps, hi
+
+
+def test_decoder():
+    print("== heap decoder (synthetic) ==")
+    h = heapdecode.decode_heap(lambda a, n: b"", "", {})
+    check(h["note"] == "no heap yet" and h["range"] is None, "no [heap] mapping -> 'no heap yet'")
+
+    read, maps, hi = fake([(0x290, 1), (0x20, 1), (0x20, 1), (0x1000 - 0x290 - 0x40, 1)])
+    h = heapdecode.decode_heap(read, maps, {})
+    st = [c["state"] for c in h["chunks"]]
+    check(st == ["tcache-struct", "inuse", "inuse", "top"], "walk finds struct, 2 in-use, top: %s" % st)
+    check(h["note"] == "arena not found", "no libc mapping -> 'arena not found'")
+    check(h["top"]["size"] == 0x1000 - 0x290 - 0x40, "top size from the walk")
+
+    # safe-linking: tcache entry for 0x20 chunks, A -> B (both chunks 0x20)
+    a, b = HEAP_LO + 0x290 + 0x10, HEAP_LO + 0x2b0 + 0x10
+    extra = {HEAP_LO + 0x10: 2,                            # counts[0] = 2
+             HEAP_LO + 0x90: a,                             # entries[0] = A (raw head)
+             a: (a >> 12) ^ b,                              # A.next = B, mangled
+             b: (b >> 12) ^ 0}                              # B.next = NULL, mangled
+    read, maps, hi = fake([(0x290, 1), (0x20, 1), (0x20, 1), (0x1000 - 0x290 - 0x40, 1)], extra)
+    h = heapdecode.decode_heap(read, maps, {})
+    tc = h["tcache"]
+    check(tc and tc[0]["chunks"] == [hex(a - 0x10), hex(b - 0x10)],
+          "tcache chain unmangled (safe-linking): %s" % (tc,))
+
+    read, maps, hi = fake([(0x290, 1), (0x20, 1)], {HEAP_LO + 0x290 + 8: 0})
+    h = heapdecode.decode_heap(read, maps, {})
+    check(h["chunks"][-1]["state"] == "bad" and h["summary"] is not None,
+          "zero size marks the chunk bad and still returns a map")
+
+    read, maps, hi = fake([(0x290, 1), (0x20, 1)], {HEAP_LO + 0x290 + 8: 0x100000 | 1})
+    h = heapdecode.decode_heap(read, maps, {})
+    check(h["chunks"][-1]["state"] == "bad", "size past heap end marks the chunk bad")
+
+    def boom(a, n):
+        raise OSError("gone")
+    h = heapdecode.decode_heap(boom, maps, {})
+    check(h["note"] and h["chunks"] == [], "unreadable heap degrades to a note")
+
+
+def test_live():
+    print("== heap capture (demo_heap) ==")
+    h = Harness(os.path.join(ROOT, "bin", "demo_heap"))
+    try:
+        first = h.until(lambda m: m.get("type") == "snapshot", desc="first snapshot")
+        check("heap" not in first, "no heap key while heap view is off")
+        h.send("heapview", {"on": True}, cid="hv")
+        ack = h.until(lambda m: m.get("type") == "ack" and m.get("id") == "hv", desc="ack")
+        check(ack["ok"], "heapview ack ok")
+        snap = h.until(lambda m: m.get("type") == "snapshot", desc="refresh snapshot")
+        check(snap.get("heap", {}).get("note") == "no heap yet", "at main: 'no heap yet'")
+
+        h.send("break", {"symbol": "after_free"}, cid="b1")
+        h.until(lambda m: m.get("id") == "b1", desc="break ack")
+        h.send("continue", cid="c1")
+        snap = h.until(lambda m: m.get("type") == "snapshot"
+                       and m.get("stop_reason") == "breakpoint", desc="after_free stop")
+        hp = snap["heap"]
+        states = {}
+        for c in hp["chunks"]:
+            states.setdefault(c["state"], []).append(c)
+        check(hp["arena"] is not None and hp["note"] is None, "arena located")
+        check(hp["top"] and hp["chunks"][-1]["state"] == "top", "top chunk last")
+        check(len(states.get("tcache", [])) == 7, "7 chunks in tcache")
+        tc = [b for b in hp["tcache"] if b["size"] == 0x20]
+        check(tc and tc[0]["count"] == 7, "tcache bin 0x20 count 7")
+        check(len(states.get("fastbin", [])) == 2, "2 chunks in fastbin")
+        check(len(states.get("unsorted", [])) == 1
+              and states["unsorted"][0]["size"] == 0x7e0, "big chunk (0x7e0) in unsorted bin")
+        check(hp["bins"]["unsorted"] and len(hp["bins"]["unsorted"][0]["chunks"]) == 1,
+              "unsorted bin lists the chunk")
+        check(any(c["state"] == "inuse" and c["size"] == 0x200 for c in hp["chunks"]),
+              "500-byte allocation shown in-use (0x200)")
+        inuse = next(c for c in hp["chunks"] if c["size"] == 0x200)
+        check(inuse["data"].startswith(b"in use".hex()), "in-use chunk carries its first bytes")
+
+        # stack -> heap cross-reference, including a dangling pointer
+        main = next(f for f in snap["frames"] if f["func"] == "main")
+        loc = {v["name"]: v for v in main["locals"]}
+        check(loc["b"].get("heap_chunk") == inuse["addr"], "local `b` tagged with its chunk")
+        check(any(r["name"] == "b" and r["frame"] == "main" for r in inuse["refs"]),
+              "chunk lists `main: b` as referrer")
+        dangling = next(c for c in hp["chunks"] if c.get("refs") and
+                        any(r["name"] == "a" for r in c["refs"]))
+        check(dangling["state"] in ("tcache", "fastbin"),
+              "`a` still points at its freed chunk (%s)" % dangling["state"])
+
+        h.send("heapview", {"on": False}, cid="hv2")
+        h.until(lambda m: m.get("type") == "ack" and m.get("id") == "hv2", desc="ack off")
+        h.send("next", cid="n1")
+        snap = h.until(lambda m: m.get("type") == "snapshot", desc="step snapshot")
+        check("heap" not in snap, "no heap key after turning heap view off")
+        h.send("quit")
+    finally:
+        h.close()
+
+
+def stop_at(h, symbol):
+    """Run to `symbol` and return the snapshot taken there."""
+    h.send("break", {"symbol": symbol}, cid="b-" + symbol)
+    h.until(lambda m: m.get("id") == "b-" + symbol, desc="break ack")
+    h.send("continue", cid="c-" + symbol)
+    return h.until(lambda m: m.get("type") == "snapshot"
+                   and m.get("stop_reason") == "breakpoint"
+                   and m["frames"][0]["func"] == symbol, desc="stop at " + symbol)
+
+
+def referrers(chunk):
+    """Variables pointing at the chunk (registers come and go with the code)."""
+    return sorted(r["name"] for r in chunk.get("refs", []) if r["frame"])
+
+
+def test_uaf():
+    print("== use after free (demo_uaf) ==")
+    h = Harness(os.path.join(ROOT, "bin", "demo_uaf"))
+    try:
+        h.until(lambda m: m.get("type") == "snapshot", desc="first snapshot")
+        h.send("heapview", {"on": True}, cid="hv")
+        h.until(lambda m: m.get("type") == "ack" and m.get("id") == "hv", desc="ack")
+
+        def session_chunk(snap):
+            main = next(f for f in snap["frames"] if f["func"] == "main")
+            addr = next(v for v in main["locals"] if v["name"] == "session")["heap_chunk"]
+            return next(c for c in snap["heap"]["chunks"] if c["addr"] == addr), addr
+
+        snap = stop_at(h, "after_alloc")
+        chunk, addr = session_chunk(snap)
+        check(chunk["state"] == "inuse" and chunk["size"] == 0x30, "after_alloc: live 0x30 chunk")
+        check(referrers(chunk) == ["session"], "after_alloc: only `session` points at it")
+
+        snap = stop_at(h, "after_free")
+        chunk, _ = session_chunk(snap)
+        check(chunk["addr"] == addr and chunk["state"] == "tcache",
+              "after_free: same chunk now in the tcache")
+        check(referrers(chunk) == ["session"], "after_free: `session` still dangles")
+        tc = [b for b in snap["heap"]["tcache"] if b["size"] == 0x30]
+        check(tc and tc[0]["count"] == 1 and tc[0]["chunks"] == [addr],
+              "after_free: tcache 0x30 holds exactly that chunk")
+
+        snap = stop_at(h, "after_reuse")
+        chunk, _ = session_chunk(snap)
+        check(chunk["addr"] == addr and chunk["state"] == "inuse",
+              "after_reuse: the freed chunk is in use again")
+        check(referrers(chunk) == ["note", "session"],
+              "after_reuse: `session` and `note` name one chunk (%s)" % referrers(chunk))
+        check(chunk["data"].startswith(("41" * 8)), "after_reuse: first bytes are the new owner's 'AAAA…'")
+        check(not any(b["chunks"] for b in snap["heap"]["tcache"]), "after_reuse: tcache empty again")
+
+        snap = stop_at(h, "after_use")
+        chunk, _ = session_chunk(snap)
+        check(chunk["addr"] == addr and referrers(chunk) == ["note", "session"],
+              "after_use: still one chunk, two owners")
+        h.send("quit")
+    finally:
+        h.close()
+
+
+def test_double_free():
+    print("== double free into the tcache (demo_double_free) ==")
+    h = Harness(os.path.join(ROOT, "bin", "demo_double_free"))
+    try:
+        h.until(lambda m: m.get("type") == "snapshot", desc="first snapshot")
+        h.send("heapview", {"on": True}, cid="hv")
+        h.until(lambda m: m.get("type") == "ack" and m.get("id") == "hv", desc="ack")
+
+        snap = stop_at(h, "after_first_free")
+        tc = next(b for b in snap["heap"]["tcache"] if b["size"] == 0x20)
+        check(tc["count"] == 1 and len(tc["chunks"]) == 1, "one free: count 1, one chunk")
+
+        snap = stop_at(h, "after_second_free")
+        tc = next(b for b in snap["heap"]["tcache"] if b["size"] == 0x20)
+        check(tc["count"] == 2, "double free: tcache count is 2")
+        check(len(tc["chunks"]) == 1, "but the chain only reaches 1 distinct chunk (it cycles)")
+        h.send("quit")
+    finally:
+        h.close()
+
+
+def test_fastbin_dup():
+    print("== double free into a fastbin (demo_fastbin_dup) ==")
+    h = Harness(os.path.join(ROOT, "bin", "demo_fastbin_dup"))
+    try:
+        h.until(lambda m: m.get("type") == "snapshot", desc="first snapshot")
+        h.send("heapview", {"on": True}, cid="hv")
+        h.until(lambda m: m.get("type") == "ack" and m.get("id") == "hv", desc="ack")
+
+        snap = stop_at(h, "after_dup")
+        fast = next(b for b in snap["heap"]["bins"]["fast"] if b["size"] == 0x20)
+        check(len(fast["chunks"]) == 2, "fastbin reaches both freed chunks: %s" % fast["chunks"])
+        a, b = fast["chunks"]
+        check(a != b, "the two chunks are distinct addresses")
+        by_addr = {c["addr"]: c for c in snap["heap"]["chunks"]}
+        check(by_addr[a]["state"] == "fastbin" and by_addr[b]["state"] == "fastbin",
+              "both chunks show as fastbin in the chunk map")
+        h.send("quit")
+    finally:
+        h.close()
+
+
+def test_heap_overflow():
+    print("== heap overflow (demo_heap_overflow) ==")
+    h = Harness(os.path.join(ROOT, "bin", "demo_heap_overflow"))
+    try:
+        h.until(lambda m: m.get("type") == "snapshot", desc="first snapshot")
+        h.send("heapview", {"on": True}, cid="hv")
+        h.until(lambda m: m.get("type") == "ack" and m.get("id") == "hv", desc="ack")
+
+        before = stop_at(h, "after_alloc")
+        main = next(f for f in before["frames"] if f["func"] == "main")
+        a_addr = next(v for v in main["locals"] if v["name"] == "a")["heap_chunk"]
+        b = next(c for c in before["heap"]["chunks"] if c["addr"] ==
+                 next(v for v in main["locals"] if v["name"] == "b")["heap_chunk"])
+        check(b["state"] == "inuse" and b["size"] == 0x20, "before: b is a normal 0x20 chunk")
+
+        after = stop_at(h, "after_overflow")
+        chunks = {c["addr"]: c for c in after["heap"]["chunks"]}
+        a_chunk = next(c for c in after["heap"]["chunks"] if c["addr"] == a_addr)
+        check(a_chunk["state"] == "inuse", "after: the overflowed chunk itself still looks fine")
+        nxt = chunks.get(b["addr"])
+        check(nxt is None or nxt["size"] != b["size"] or nxt["state"] == "bad",
+              "after: the next chunk's size field no longer matches its pre-overflow state")
+        h.send("quit")
+    finally:
+        h.close()
+
+
+if __name__ == "__main__":
+    build()
+    test_decoder()
+    test_live()
+    test_uaf()
+    test_double_free()
+    test_fastbin_dup()
+    test_heap_overflow()
+    print()
+    if FAILURES:
+        print("%d FAILURES:" % len(FAILURES))
+        for f in FAILURES:
+            print("  - " + f)
+        sys.exit(1)
+    print("ALL TESTS PASSED")
