@@ -20,6 +20,19 @@ from test_snapshots import Harness, check, FAILURES  # noqa: E402
 HEAP_LO = 0x555555559000
 
 
+def glibc_modern():
+    """True on glibc >= 2.43: fastbins removed, tcache lazily allocated with
+    76 bins whose num_slots[] counts *remaining* capacity (fill count 16)."""
+    import ctypes
+    buf = ctypes.create_string_buffer(64)
+    ctypes.CDLL(None).confstr(2, buf, 64)       # _CS_GNU_LIBC_VERSION
+    try:
+        maj, minor = (int(x) for x in buf.value.decode().split()[-1].split(".")[:2])
+    except ValueError:
+        return False
+    return (maj, minor) >= (2, 43)
+
+
 def build():
     os.makedirs(os.path.join(ROOT, "bin"), exist_ok=True)
     for name in ("demo_heap", "demo_uaf", "demo_heap_overflow"):
@@ -80,6 +93,27 @@ def test_decoder():
     check(tc and tc[0]["chunks"] == [hex(a - 0x10), hex(b - 0x10)],
           "tcache chain unmangled (safe-linking): %s" % (tc,))
 
+    # glibc >= 2.43: the tcache struct is a 0x300 chunk allocated at the
+    # first free (here, mid-heap), with remaining-capacity slots (fill 16)
+    # and 76 bins; two 0x20 chunks sit in bin 0
+    m_a = HEAP_LO + 0x310
+    extra = {HEAP_LO + 0x10 + 8 * k: 0x0010001000100010   # every slot = 16
+             for k in range((76 * 2 + 7) // 8)}
+    extra[HEAP_LO + 0x10] = 0x001000100010000E            # slots[0] = 14 -> 2 used
+    extra[HEAP_LO + 0x10 + 76 * 2] = m_a                  # entries[0] = A
+    extra[m_a] = (m_a >> 12) ^ 0                          # A.next = NULL, mangled
+    read, maps, hi = fake([(0x300, 1), (0x20, 1), (0x20, 1),
+                           (0x1000 - 0x300 - 0x40, 1)], extra)
+    h = heapdecode.decode_heap(read, maps, {})
+    st = [c["state"] for c in h["chunks"]]
+    tc = h["tcache"]
+    check(st == ["tcache-struct", "tcache", "inuse", "top"],
+          "2.43 struct marked by address, freed chunk in tcache: %s" % st)
+    check(tc and tc[0]["size"] == 0x20 and tc[0]["count"] == 2
+          and tc[0]["chunks"] == [hex(m_a - 0x10)],
+          "2.43 tcache bin decoded from remaining slots: %s" % (tc,))
+    check(h["note"] == "arena not found", "2.43 synthetic: no libc -> note")
+
     read, maps, hi = fake([(0x290, 1), (0x20, 1)], {HEAP_LO + 0x290 + 8: 0})
     h = heapdecode.decode_heap(read, maps, {})
     check(h["chunks"][-1]["state"] == "bad" and h["summary"] is not None,
@@ -113,15 +147,25 @@ def test_live():
         snap = h.until(lambda m: m.get("type") == "snapshot"
                        and m.get("stop_reason") == "breakpoint", desc="after_free stop")
         hp = snap["heap"]
+        modern = glibc_modern()
         states = {}
         for c in hp["chunks"]:
             states.setdefault(c["state"], []).append(c)
         check(hp["arena"] is not None and hp["note"] is None, "arena located")
+        check(hp.get("layout") == ("v2" if modern else "v1"),
+              "malloc layout detected (%s)" % hp.get("layout"))
         check(hp["top"] and hp["chunks"][-1]["state"] == "top", "top chunk last")
-        check(len(states.get("tcache", [])) == 7, "7 chunks in tcache")
+        # the demo frees 9 small chunks (a + many[0..7]): up to 2.42 the
+        # tcache holds 7 and the rest go to the fastbin; 2.43 has no
+        # fastbins and a fill count of 16, so all 9 sit in the tcache
+        want_tc = 9 if modern else 7
+        check(len(states.get("tcache", [])) == want_tc,
+              "%d chunks in tcache" % want_tc)
         tc = [b for b in hp["tcache"] if b["size"] == 0x20]
-        check(tc and tc[0]["count"] == 7, "tcache bin 0x20 count 7")
-        check(len(states.get("fastbin", [])) == 2, "2 chunks in fastbin")
+        check(tc and tc[0]["count"] == want_tc,
+              "tcache bin 0x20 count %d" % want_tc)
+        check(len(states.get("fastbin", [])) == (0 if modern else 2),
+              "fastbin chunk count")
         check(len(states.get("unsorted", [])) == 1
               and states["unsorted"][0]["size"] == 0x7e0, "big chunk (0x7e0) in unsorted bin")
         check(hp["bins"]["unsorted"] and len(hp["bins"]["unsorted"][0]["chunks"]) == 1,
@@ -234,6 +278,11 @@ def test_double_free():
 
 
 def test_fastbin_dup():
+    if glibc_modern():
+        # glibc >= 2.43 has no fastbins; the demo's third free lands in the
+        # tcache and aborts on the key check, so there is nothing to capture
+        print("== double free into a fastbin: skipped (glibc >= 2.43 has no fastbins) ==")
+        return
     print("== double free into a fastbin (demo_fastbin_dup) ==")
     h = Harness(os.path.join(ROOT, "bin", "demo_fastbin_dup"))
     try:

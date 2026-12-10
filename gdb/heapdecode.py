@@ -2,8 +2,11 @@
 
 The capture engine hands it a memory reader and the process mappings; it
 returns the `heap` object of a snapshot. Targets x86-64 glibc >= 2.32
-(safe-linking, 16-bit tcache counts). Anything it cannot decode degrades to
-a note; it never raises.
+(safe-linking, 16-bit tcache counts). Both malloc layouts are supported:
+glibc <= 2.42 (fastbins, tcache struct as first chunk, 64 bins) and
+glibc >= 2.43 (fastbins removed, tcache lazily allocated with 76 bins and
+remaining-capacity slots). Anything it cannot decode degrades to a note; it
+never raises.
 
     decode_heap(read, maps_text, cache) -> dict
 
@@ -17,10 +20,15 @@ BIN_CHAIN_LIMIT = 256     # max entries followed per bin
 HEAP_READ_LIMIT = 8 << 20  # heap bytes mirrored per snapshot
 DATA_BYTES = 16           # user bytes shown per chunk
 MIN_CHUNK = 0x20
-TCACHE_CHUNK = 0x290      # size of the tcache_perthread_struct chunk
-TCACHE_BINS = 64
-ARENA_TOP = 0x60          # offsetof(malloc_state, top)
-ARENA_FAST = 0x10         # offsetof(malloc_state, fastbinsY)
+TCACHE_CHUNK = 0x290      # tcache struct chunk, glibc <= 2.42 (64 bins)
+TCACHE_CHUNK_V2 = 0x300   # tcache struct chunk, glibc >= 2.43 (76 bins)
+TCACHE_BINS = 64          # small bins, both layouts
+TCACHE_BINS_V2 = 76       # glibc >= 2.43: 64 small + 12 large
+TCACHE_FILL = 7           # default per-bin capacity, glibc <= 2.42
+TCACHE_FILL_V2 = 16       # default per-bin capacity, glibc >= 2.43 (TCACHE_FILL_COUNT)
+ARENA_TOP = 0x60          # offsetof(malloc_state, top), glibc <= 2.42
+ARENA_TOP_V2 = 0x08       # offsetof(malloc_state, top), glibc >= 2.43
+ARENA_FAST = 0x10         # offsetof(malloc_state, fastbinsY), glibc <= 2.42
 NFASTBINS = 10
 NBINS = 127               # bins 1..126 used (1 = unsorted, 2..63 small, 64.. large)
 
@@ -74,15 +82,19 @@ def _unmangle(stored, pos):
 
 
 def _find_arena(read, maps, mem, top, cache):
-    """Address of main_arena, or None. Looks for a libc data word equal to the
-    heap's top pointer at offsetof(malloc_state, top) and validates the
-    surrounding fastbin/bin heads."""
+    """(address of main_arena, offset of its top field), or None.
+
+    Looks for a libc data word equal to the heap's top pointer; the word *is*
+    the `top` field, whose offset inside malloc_state differs between glibc
+    layouts: 0x60 up to 2.42 (mutex, flags, have_fastchunks, fastbinsY[10])
+    and 0x08 from 2.43 on, which removed the fastbins. The bin array sits at
+    top-field + 0x10 in both layouts, so only the fastbin scan differs."""
     heap_lo, heap_hi = mem.lo, mem.hi
     known = cache.get("arena")
     if known is not None:
         try:
-            if mem.u64(known + ARENA_TOP) == top:
-                return known
+            if mem.u64(known[0] + known[1]) == top:
+                return tuple(known)
         except Exception:
             pass
         cache.pop("arena", None)
@@ -90,14 +102,17 @@ def _find_arena(read, maps, mem, top, cache):
     def in_heap(v):
         return heap_lo <= v < heap_hi
 
-    def valid(arena):
+    def valid(arena, toff):
         try:
-            for i in range(NFASTBINS):
-                v = mem.u64(arena + ARENA_FAST + 8 * i)
-                if v and not in_heap(v):
-                    return False
-            head = arena + ARENA_TOP
-            for i in (1, 2, 3):       # unsorted + first small bins
+            if toff == ARENA_TOP:       # legacy: fastbinsY holds NULL or heap ptrs
+                for i in range(NFASTBINS):
+                    v = mem.u64(arena + ARENA_FAST + 8 * i)
+                    if v and not in_heap(v):
+                        return False
+            elif mem.u64(arena) > 0xFFFFFFFF:
+                return False            # 2.43+: mutex and flags are two small ints
+            head = arena + toff
+            for i in (1, 2, 3):         # unsorted + first small bins
                 here = head + (i - 1) * 0x10
                 fd, bk = mem.u64(here + 0x10), mem.u64(here + 0x18)
                 for v in (fd, bk):
@@ -123,10 +138,11 @@ def _find_arena(read, maps, mem, top, cache):
             pos = data.find(packed)
             while pos != -1:
                 if pos % 8 == 0 and pos >= ARENA_TOP:
-                    arena = rlo + pos - ARENA_TOP
-                    if valid(arena):
-                        cache["arena"] = arena
-                        return arena
+                    for toff in (ARENA_TOP, ARENA_TOP_V2):
+                        arena = rlo + pos - toff
+                        if valid(arena, toff):
+                            cache["arena"] = [arena, toff]
+                            return arena, toff
                 pos = data.find(packed, pos + 1)
     return None
 
@@ -146,16 +162,17 @@ def _chain(mem, head, pos_of, mangled, limit=BIN_CHAIN_LIMIT):
     return out
 
 
-def _tcache(mem, first):
-    """tcache bins [{size, count, chunks}] from the first heap chunk (None if
-    the heap does not start with a tcache struct)."""
+def _tcache_legacy(mem, first):
+    """glibc <= 2.42 tcache: the first heap chunk is the 0x290 struct with
+    counts[] (chunks per bin) then entries[]. Returns (bins, struct_addr) or
+    (None, None)."""
     try:
         if mem.u64(first + 8) & ~7 != TCACHE_CHUNK:
-            return None
+            return None, None
         counts = [mem.u16(first + 0x10 + 2 * i) for i in range(TCACHE_BINS)]
         ents = [mem.u64(first + 0x90 + 8 * i) for i in range(TCACHE_BINS)]
     except Exception:
-        return None
+        return None, None
     out = []
     for i in range(TCACHE_BINS):
         if not counts[i] and not ents[i]:
@@ -164,7 +181,48 @@ def _tcache(mem, first):
         ch = _chain(mem, ents[i], lambda p: p, True, limit=max(counts[i], 1) + 8)
         out.append({"size": MIN_CHUNK + 0x10 * i, "count": counts[i],
                     "chunks": [c - 0x10 for c in ch]})
-    return out
+    return out, first
+
+
+def _tc_size_v2(i):
+    """Chunk size represented by tcache bin i in glibc >= 2.43. The first 64
+    bins are 0x20 + 0x10*i; the 12 large bins cover power-of-two ranges
+    (large_csize2tidx), so we report the range's lower bound."""
+    if i < TCACHE_BINS:
+        return MIN_CHUNK + 0x10 * i
+    return 1 << (11 + i - TCACHE_BINS)
+
+
+def _tcache_v2(mem, chunks):
+    """glibc >= 2.43 tcache: allocated lazily at the first free(), a 0x300
+    chunk that can sit anywhere in the heap. num_slots[] holds the *remaining*
+    capacity (starts at TCACHE_FILL_V2, decremented on put). Returns (bins,
+    struct_addr) or (None, None)."""
+    for c in chunks:
+        if c["size"] != TCACHE_CHUNK_V2:
+            continue
+        try:
+            user = c["addr"] + 0x10
+            slots = [mem.u16(user + 2 * i) for i in range(TCACHE_BINS_V2)]
+            ents = [mem.u64(user + 2 * TCACHE_BINS_V2 + 8 * i)
+                    for i in range(TCACHE_BINS_V2)]
+        except Exception:
+            continue
+        if any(s > 0x100 for s in slots) or any(
+                e and not mem.inheap(e) for e in ents):
+            continue
+        out = []
+        for i in range(TCACHE_BINS_V2):
+            # num_slots holds the remaining capacity; the default fill count
+            # may be retuned via glibc.malloc.tcache_count, hence the clamp
+            count = TCACHE_FILL_V2 - slots[i]
+            ch = _chain(mem, ents[i], lambda p: p, True, limit=TCACHE_FILL_V2 + 8)
+            if count <= 0 and not ch:
+                continue
+            out.append({"size": _tc_size_v2(i), "count": max(count, len(ch)),
+                        "chunks": [x - 0x10 for x in ch]})
+        return out, c["addr"]
+    return None, None
 
 
 def _fastbins(mem, arena):
@@ -180,10 +238,11 @@ def _fastbins(mem, arena):
     return out
 
 
-def _bins(mem, arena):
-    """(unsorted, small, large) bin lists; each [{size?, chunks}]."""
+def _bins(mem, arena, toff):
+    """(unsorted, small, large) bin lists; each [{size?, chunks}]. The bin
+    array sits at top-field + 0x10 in both glibc layouts."""
     unsorted, small, large = [], [], []
-    base = arena + ARENA_TOP
+    base = arena + toff
     for i in range(1, NBINS):
         here = base + (i - 1) * 0x10
         try:
@@ -239,7 +298,8 @@ def _walk(mem, top_addr):
 
 
 def decode_heap(read, maps_text, cache):
-    heap = {"range": None, "arena": None, "chunks": [], "tcache": [],
+    heap = {"range": None, "arena": None, "layout": None, "chunks": [],
+            "tcache": [],
             "bins": {"fast": [], "unsorted": [], "small": [], "large": []},
             "top": None, "summary": None, "note": None}
     try:
@@ -255,18 +315,26 @@ def decode_heap(read, maps_text, cache):
             return heap
 
         # arena first (it names the top chunk), found via the last chunk's address
-        tc = _tcache(mem, mem.lo)
         _, top_guess = _walk(mem, None)
-        arena = _find_arena(read, maps, mem, top_guess["addr"], cache) if top_guess else None
+        found = _find_arena(read, maps, mem, top_guess["addr"], cache) if top_guess else None
+        arena, toff = found if found else (None, None)
         top_addr = None
         if arena is not None:
             heap["arena"] = arena
+            heap["layout"] = "v2" if toff != ARENA_TOP else "v1"
             try:
-                top_addr = mem.u64(arena + ARENA_TOP)
+                top_addr = mem.u64(arena + toff)
             except Exception:
                 top_addr = None
         chunks, top = _walk(mem, top_addr)
         heap["top"] = top
+
+        # the tcache struct is the first heap chunk up to glibc 2.42; from 2.43
+        # on it is a 0x300 chunk allocated at the first free(), anywhere in the
+        # heap. Both are validated structurally, so try legacy first.
+        tc, tc_struct = _tcache_legacy(mem, mem.lo)
+        if tc is None:
+            tc, tc_struct = _tcache_v2(mem, chunks)
 
         free_as = {}
         if tc:
@@ -275,8 +343,8 @@ def decode_heap(read, maps_text, cache):
                 for c in b["chunks"]:
                     free_as.setdefault(c, "tcache")
         if arena is not None:
-            fast = _fastbins(mem, arena)
-            unsorted, small, large = _bins(mem, arena)
+            fast = [] if toff != ARENA_TOP else _fastbins(mem, arena)  # no fastbins in 2.43+
+            unsorted, small, large = _bins(mem, arena, toff)
             heap["bins"] = {"fast": fast, "unsorted": unsorted, "small": small,
                             "large": large}
             for kind, lst in (("fastbin", fast), ("unsorted", unsorted),
@@ -301,9 +369,12 @@ def decode_heap(read, maps_text, cache):
                 except Exception:
                     c["data"] = None
         # the tcache struct itself is bookkeeping, not a user allocation
-        if tc is not None and chunks and chunks[0]["size"] == TCACHE_CHUNK:
-            chunks[0]["state"] = "tcache-struct"
-            chunks[0].pop("data", None)
+        if tc_struct is not None:
+            for c in chunks:
+                if c["addr"] == tc_struct:
+                    c["state"] = "tcache-struct"
+                    c.pop("data", None)
+                    break
         heap["chunks"] = chunks
         inuse = sum(c["size"] for c in chunks if c["state"] == "inuse")
         free = sum(c["size"] for c in chunks if c["state"] in
