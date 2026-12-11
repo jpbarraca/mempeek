@@ -35,18 +35,18 @@ easier to understand when you can see them move.
 
 ```bash
 git clone <this repository> mempeek && cd mempeek
-./run.sh              # or: python3 run.py
+./run.py
 ```
 
-`run.sh` (a thin shim over `run.py`) builds the demos, starts the server and the
+`run.py` builds the demos, starts the server and the
 capture engine, and prints a
 URL like `http://127.0.0.1:8080/?token=…` — open **that** URL (the token is what
 lets the page control GDB, see [Security](#gdb-console--security)).
 
 ```bash
-./run.sh bin/demo_structs            # another demo
-./run.sh --port 8123 ./mytool arg1   # your own program (see below), custom port
-./run.sh --help
+./run.py bin/demo_structs            # another demo
+./run.py --port 8123 ./mytool arg1   # your own program (see below), custom port
+./run.py --help
 ```
 
 | Option | Meaning |
@@ -66,7 +66,7 @@ Debug info and the frame pointer are required, and optimisations should be off:
 
 ```bash
 gcc -g -O0 -fno-omit-frame-pointer -o mytool mytool.c
-./run.sh ./mytool
+./run.py ./mytool
 ```
 
 ### Running the target in a container
@@ -79,7 +79,7 @@ demos in a sandbox:
 
 ```bash
 podman build -t mempeek-target -f Containerfile .
-./run.sh --container mempeek-target -- bin/demo_heap
+./run.py --container mempeek-target -- bin/demo_heap
 ```
 
 With `--container`, the demo programs are compiled *inside* the image so the
@@ -122,7 +122,7 @@ queued, never dropped. A reloaded page replays the latest state and output.
 
 `bin/demo_heap` allocates and frees chunks so that every heap state shows up at
 once (in use, tcache, fastbin, unsorted). `bin/demo_uaf` is a use-after-free to
-walk through in the **Heap** tab: `./run.sh bin/demo_uaf`, add breakpoints
+walk through in the **Heap** tab: `./run.py bin/demo_uaf`, add breakpoints
 `after_alloc`, `after_free`, `after_reuse`, `after_use` and Continue between them.
 After `after_free` the chunk is in the tcache but `session` still points at it; at
 `after_reuse` a new allocation got the same chunk, so `session` and `note` both
@@ -157,7 +157,7 @@ WebSocket is access to your account. MemPeek therefore:
 - listens on `127.0.0.1` only by default;
 - refuses console commands that run host programs or write files — `shell`,
   `python`, `pipe`, `source`, `eval`, `define`, `save`, `file`, … and `$_shell`
-  (`./run.sh --allow-unsafe-gdb` lifts this).
+  (`./run.py --allow-unsafe-gdb` lifts this).
 
 The command filter guards against accidents; it is **not a sandbox**. `call` and
 `print` can still invoke functions in the debugged program (for example libc

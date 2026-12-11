@@ -41,7 +41,7 @@ def run(args, cwd=ROOT, env=None, timeout=120):
 def copy_checkout():
     """A pristine copy of the sources (no bin/), as after `git clone`."""
     dst = tempfile.mkdtemp(prefix="mempeek-checkout-")
-    for item in ("run.py", "run.sh", "gdb", "server", "static", "vendor", "tests"):
+    for item in ("run.py", "gdb", "server", "static", "vendor", "tests"):
         src = os.path.join(ROOT, item)
         if os.path.isdir(src):
             shutil.copytree(src, os.path.join(dst, item),
@@ -113,10 +113,6 @@ def main():
     check(r.returncode == 2 and "Usage" in r.stderr, "unknown option -> usage, exit 2")
     r = run(["--port", "abc"])
     check(r.returncode == 2, "non-numeric --port -> exit 2")
-
-    r = subprocess.run(["bash", os.path.join(ROOT, "run.sh"), "--help"],
-                       capture_output=True, text=True)
-    check(r.returncode == 0 and "Usage" in r.stdout, "run.sh shim forwards to run.py")
 
     print("== launcher: prerequisites ==")
     fake = tempfile.mkdtemp(prefix="mempeek-nogdb-")

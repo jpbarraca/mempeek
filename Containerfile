@@ -3,7 +3,7 @@
 # allocator behaviour, e.g. the glibc 2.43 malloc layout changes).
 #
 #   podman build -t mempeek-target .
-#   ./run.sh --container mempeek-target -- bin/demo_recurse
+#   ./run.py --container mempeek-target -- bin/demo_recurse
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gdb gcc libc6-dev python3 procps \

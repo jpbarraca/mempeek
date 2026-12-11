@@ -2,7 +2,6 @@
 # MemPeek launcher: build the demo programs, start the relay server, then run
 # the capture engine (GDB) on a target. Open the printed URL in a browser.
 #
-# This is the Python port of the original run.sh; ./run.sh is a thin exec shim.
 import argparse
 import ctypes
 import os
@@ -69,7 +68,7 @@ def usage():
 
 # ---- arguments -------------------------------------------------------------
 class _Parser(argparse.ArgumentParser):
-    """argparse, but a bad option prints our usage the way run.sh always did."""
+    """argparse, but a bad option prints our usage instead of argparse's."""
 
     def error(self, message):
         print("%s: error: %s" % (os.path.basename(sys.argv[0]), message), file=sys.stderr)
