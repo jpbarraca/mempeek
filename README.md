@@ -35,10 +35,11 @@ easier to understand when you can see them move.
 
 ```bash
 git clone <this repository> mempeek && cd mempeek
-./run.sh
+./run.sh              # or: python3 run.py
 ```
 
-`run.sh` builds the demos, starts the server and the capture engine, and prints a
+`run.sh` (a thin shim over `run.py`) builds the demos, starts the server and the
+capture engine, and prints a
 URL like `http://127.0.0.1:8080/?token=…` — open **that** URL (the token is what
 lets the page control GDB, see [Security](#gdb-console--security)).
 
@@ -53,6 +54,7 @@ lets the page control GDB, see [Security](#gdb-console--security)).
 | `--port N` | HTTP/WebSocket port (default `8080`, or `$MEMPEEK_PORT`) |
 | `--driver-port N` | capture-engine port (default `9124`, or `$MEMPEEK_DRIVER_PORT`) |
 | `--allow-unsafe-gdb` | let the console run `shell`, `python`, … (off by default) |
+| `--container IMAGE` | run the target under GDB inside this podman image (see below) |
 
 Environment: `MEMPEEK_TOKEN` pins the access token, `MEMPEEK_DELAY_MS` sets the
 auto-step delay, `MEMPEEK_LINK_TIMEOUT` is how long the engine waits for a lost

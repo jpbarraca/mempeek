@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for run.sh (launcher behaviour): prerequisites, options, startup, shutdown.
+"""Tests for run.py (launcher behaviour): prerequisites, options, startup, shutdown.
 
     python3 tests/test_launcher.py
 """
@@ -34,14 +34,14 @@ def listening(port):
 
 
 def run(args, cwd=ROOT, env=None, timeout=120):
-    return subprocess.run(["bash", os.path.join(cwd, "run.sh")] + args, cwd=cwd,
+    return subprocess.run([sys.executable, os.path.join(cwd, "run.py")] + args, cwd=cwd,
                           capture_output=True, text=True, timeout=timeout, env=env)
 
 
 def copy_checkout():
     """A pristine copy of the sources (no bin/), as after `git clone`."""
     dst = tempfile.mkdtemp(prefix="mempeek-checkout-")
-    for item in ("run.sh", "gdb", "server", "static", "vendor", "tests"):
+    for item in ("run.py", "run.sh", "gdb", "server", "static", "vendor", "tests"):
         src = os.path.join(ROOT, item)
         if os.path.isdir(src):
             shutil.copytree(src, os.path.join(dst, item),
@@ -52,11 +52,11 @@ def copy_checkout():
 
 
 class Launched:
-    """run.sh started in the background; waits for the printed URL."""
+    """run.py started in the background; waits for the printed URL."""
 
     def __init__(self, cwd, args, timeout=120):
         self.proc = subprocess.Popen(
-            ["bash", os.path.join(cwd, "run.sh")] + args, cwd=cwd,
+            [sys.executable, os.path.join(cwd, "run.py")] + args, cwd=cwd,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             start_new_session=True)
         self.lines, self.url = [], None
@@ -71,7 +71,7 @@ class Launched:
         self.out = "\n".join(self.lines)
 
     def stop(self, sig=signal.SIGINT):
-        """Signal run.sh only (not its children); wait for it to exit."""
+        """Signal run.py only (not its children); wait for it to exit."""
         if self.proc.poll() is None:
             self.proc.send_signal(sig)
         try:
@@ -113,6 +113,10 @@ def main():
     check(r.returncode == 2 and "Usage" in r.stderr, "unknown option -> usage, exit 2")
     r = run(["--port", "abc"])
     check(r.returncode == 2, "non-numeric --port -> exit 2")
+
+    r = subprocess.run(["bash", os.path.join(ROOT, "run.sh"), "--help"],
+                       capture_output=True, text=True)
+    check(r.returncode == 0 and "Usage" in r.stdout, "run.sh shim forwards to run.py")
 
     print("== launcher: prerequisites ==")
     fake = tempfile.mkdtemp(prefix="mempeek-nogdb-")
