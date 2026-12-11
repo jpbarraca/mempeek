@@ -67,6 +67,26 @@ gcc -g -O0 -fno-omit-frame-pointer -o mytool mytool.c
 ./run.sh ./mytool
 ```
 
+### Running the target in a container
+
+The capture engine (GDB) can run inside a podman container instead of
+natively, so you can debug against the glibc of your choosing — handy for
+reproducing allocator behaviour that differs between distros (e.g. the
+glibc 2.43 malloc layout changes) and for running the deliberately broken
+demos in a sandbox:
+
+```bash
+podman build -t mempeek-target -f Containerfile .
+./run.sh --container mempeek-target -- bin/demo_heap
+```
+
+With `--container`, the demo programs are compiled *inside* the image so the
+binary matches its glibc, and the driver connects back to the server over
+podman's host networking — nothing is port-forwarded. A standalone engine
+anywhere on the network can also connect with
+`MEMPEEK_DRIVER_HOST=<server-ip>` (plus `MEMPEEK_DRIVER_PORT`), as long as
+the server was started with `--host` on a reachable address.
+
 ## Using the UI
 
 A code column and a console on the left; on the right a **Stack | Heap** tab switch
@@ -196,10 +216,11 @@ tests/run_all.sh security     # only suites whose name contains "security"
 
 - Linux x86-64 (System V ABI), single-threaded programs, built `-g -O0
   -fno-omit-frame-pointer`; optimised builds have no recoverable variable locations.
-- Heap view: glibc >= 2.32 (safe-linking), main arena only — no threads' arenas or
-  mmapped chunks. It is decoded heuristically from raw memory (libc has no symbols
-  here); when the arena cannot be found you still get the chunk map. Tested on
-  glibc 2.41.
+- Heap view: glibc >= 2.32 (safe-linking), including both malloc layouts
+  (<= 2.42 and >= 2.43) and thread arenas off `main_arena.next`; mmapped
+  chunks are not tracked. It is decoded heuristically from raw memory (libc
+  has no symbols here); when the arena cannot be found you still get the
+  chunk map. Tested on glibc 2.39, 2.41 and 2.43.
 - Read-only view: MemPeek does not write the program's memory or registers (the
   GDB console can, if you ask it to).
 - Auto mode steps by source line, so it does not crawl through code without debug

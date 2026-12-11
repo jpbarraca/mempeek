@@ -4,7 +4,9 @@
 Usage:
     MEMPEEK_DRIVER_PORT=9124 gdb -batch -x gdb/driver.py --args ./bin [args...]
 
-Connects to the relay server over localhost TCP (newline-delimited JSON).
+Connects to the relay server over TCP (newline-delimited JSON). The server
+is normally on localhost; set MEMPEEK_DRIVER_HOST when the driver runs
+elsewhere, e.g. inside a podman container.
 
 Emits:   hello | snapshot | state | ack | diagnostic | output
 Accepts: {"type":"command","id":...,"cmd":...,"args":{...}}
@@ -26,7 +28,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import heapdecode  # noqa: E402  (sibling module, decodes the glibc heap)
 
-HOST = "127.0.0.1"
+HOST = os.environ.get("MEMPEEK_DRIVER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("MEMPEEK_DRIVER_PORT", "9124"))
 DELAY_MS = max(20, int(os.environ.get("MEMPEEK_DELAY_MS", "400")))
 LINK_TIMEOUT = float(os.environ.get("MEMPEEK_LINK_TIMEOUT", "60"))  # s without relay before giving up
