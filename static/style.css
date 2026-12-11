@@ -417,6 +417,7 @@ body.resizing-row { cursor: row-resize; user-select: none; }
 .st-small { color: #d2a8ff; border-color: #d2a8ff; }
 .st-large { color: #ff7b72; border-color: #ff7b72; }
 .st-free { color: #f85149; border-color: #f85149; }
+.st-remainder { color: #ffa657; border-color: #ffa657; }
 .st-bad { color: #fff; border-color: #f85149; background: #5b1d1d; }
 .st-top { color: #7a8798; border-color: #7a8798; }
 .chunk.st-tcache-struct { opacity: 0.6; }

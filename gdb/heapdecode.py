@@ -211,12 +211,16 @@ def _tcache_v2(mem, chunks):
         if any(s > 0x100 for s in slots) or any(
                 e and not mem.inheap(e) for e in ents):
             continue
+        # num_slots holds the remaining capacity; the fill count may be
+        # retuned via glibc.malloc.tcache_count, but untouched bins still
+        # carry the initial fill, so recover it from the struct itself (if
+        # every bin was used at least once, the clamp below still reports
+        # the true chain lengths)
+        fill = max(slots)
         out = []
         for i in range(TCACHE_BINS_V2):
-            # num_slots holds the remaining capacity; the default fill count
-            # may be retuned via glibc.malloc.tcache_count, hence the clamp
-            count = TCACHE_FILL_V2 - slots[i]
-            ch = _chain(mem, ents[i], lambda p: p, True, limit=TCACHE_FILL_V2 + 8)
+            count = fill - slots[i]
+            ch = _chain(mem, ents[i], lambda p: p, True, limit=fill + 8)
             if count <= 0 and not ch:
                 continue
             out.append({"size": _tc_size_v2(i), "count": max(count, len(ch)),
@@ -318,14 +322,19 @@ def decode_heap(read, maps_text, cache):
         _, top_guess = _walk(mem, None)
         found = _find_arena(read, maps, mem, top_guess["addr"], cache) if top_guess else None
         arena, toff = found if found else (None, None)
-        top_addr = None
+        top_addr = rem_addr = None
         if arena is not None:
             heap["arena"] = arena
             heap["layout"] = "v2" if toff != ARENA_TOP else "v1"
             try:
                 top_addr = mem.u64(arena + toff)
+                # last_remainder follows top in both layouts (the remainder
+                # of the most recent small-request split, kept unsorted)
+                rem_addr = mem.u64(arena + toff + 8)
+                if not mem.inheap(rem_addr):
+                    rem_addr = None
             except Exception:
-                top_addr = None
+                top_addr = rem_addr = None
         chunks, top = _walk(mem, top_addr)
         heap["top"] = top
 
@@ -360,10 +369,17 @@ def decode_heap(read, maps_text, cache):
                 st = free_as.get(c["addr"])
                 nxt = chunks[i + 1] if i + 1 < len(chunks) else None
                 if st:
-                    c["state"] = st
+                    # a bin-listed chunk that is also last_remainder gets the
+                    # more specific label (the pointer can go stale otherwise)
+                    c["state"] = ("remainder" if rem_addr is not None
+                                  and c["addr"] == rem_addr
+                                  and st in ("unsorted", "small", "large", "free")
+                                  else st)
                 elif nxt is not None and nxt["state"] != "bad" and not nxt["prev_inuse"]:
-                    c["state"] = "free"
-            if c["state"] in ("inuse", "tcache", "fastbin", "free", "unsorted", "small", "large"):
+                    c["state"] = ("remainder" if rem_addr is not None
+                                  and c["addr"] == rem_addr else "free")
+            if c["state"] in ("inuse", "tcache", "fastbin", "free", "unsorted",
+                              "small", "large", "remainder"):
                 try:
                     c["data"] = mem.bytes(c["addr"] + 0x10, min(DATA_BYTES, max(c["size"] - 0x10, 0))).hex()
                 except Exception:
@@ -378,7 +394,8 @@ def decode_heap(read, maps_text, cache):
         heap["chunks"] = chunks
         inuse = sum(c["size"] for c in chunks if c["state"] == "inuse")
         free = sum(c["size"] for c in chunks if c["state"] in
-                   ("tcache", "fastbin", "free", "unsorted", "small", "large"))
+                   ("tcache", "fastbin", "free", "unsorted", "small", "large",
+                    "remainder"))
         heap["summary"] = {"inuse_bytes": inuse, "free_bytes": free,
                            "chunks": len(chunks),
                            "truncated": len(chunks) >= CHUNK_LIMIT}

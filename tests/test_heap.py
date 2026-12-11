@@ -114,6 +114,50 @@ def test_decoder():
           "2.43 tcache bin decoded from remaining slots: %s" % (tc,))
     check(h["note"] == "arena not found", "2.43 synthetic: no libc -> note")
 
+    # same, but with a retuned fill count (glibc.malloc.tcache_count=8):
+    # the decoder must recover 8 from the untouched bins' slots
+    extra = {HEAP_LO + 0x10 + 8 * k: 0x0008000800080008
+             for k in range((76 * 2 + 7) // 8)}
+    extra[HEAP_LO + 0x10] = 0x0008000800080006              # slots[0] = 6
+    extra[HEAP_LO + 0x10 + 76 * 2] = m_a
+    extra[m_a] = (m_a >> 12) ^ 0
+    read, maps, hi = fake([(0x300, 1), (0x20, 1), (0x20, 1),
+                           (0x1000 - 0x300 - 0x40, 1)], extra)
+    h = heapdecode.decode_heap(read, maps, {})
+    tc = h["tcache"]
+    check(tc and tc[0]["count"] == 2,
+          "2.43 tuned fill count recovered from slots: %s" % (tc,))
+
+    # last_remainder tagging: fake a legacy main_arena in a libc mapping whose
+    # top points at our top chunk and whose last_remainder names a freed chunk
+    lib_lo = 0x7f0000000000
+    a_addr = lib_lo                               # fake main_arena, image base
+    top_a = HEAP_LO + 0x220                       # top chunk of the heap below
+    rem = HEAP_LO + 0x20                          # freed 0x200 chunk
+    head = a_addr + heapdecode.ARENA_TOP          # bins array
+    arena_img = bytearray(0x1000)          # whole fake libc mapping
+    struct.pack_into("<Q", arena_img, heapdecode.ARENA_TOP, top_a)
+    struct.pack_into("<Q", arena_img, heapdecode.ARENA_TOP + 8, rem)
+    for i in range(4):                            # empty bins: fd = bk = head
+        here = head + i * 0x10 - a_addr
+        struct.pack_into("<Q", arena_img, here + 0x10, head + i * 0x10)
+        struct.pack_into("<Q", arena_img, here + 0x18, head + i * 0x10)
+    arena_img = bytes(arena_img)
+    # heap: in-use 0x20, freed 0x200 (the top chunk after it has prev_inuse
+    # cleared, so the walk classifies it as free before the remainder tag)
+    read, maps, hi = fake([(0x20, 1), (0x200, 1), (0x1000 - 0x220, 0)])
+
+    def read2(addr, n):
+        if lib_lo <= addr and addr + n <= lib_lo + 0x1000:
+            return arena_img[addr - lib_lo:addr - lib_lo + n]
+        return read(addr, n)
+
+    maps2 = ("%x-%x rw-p 00000000 00:00 0 /usr/lib/libc.so.6\n" % (lib_lo, lib_lo + 0x1000)) + maps
+    h = heapdecode.decode_heap(read2, maps2, {})
+    st = [c["state"] for c in h["chunks"]]
+    check(h["note"] is None and st == ["inuse", "remainder", "top"],
+          "last_remainder tags the freed chunk: %s" % st)
+
     read, maps, hi = fake([(0x290, 1), (0x20, 1)], {HEAP_LO + 0x290 + 8: 0})
     h = heapdecode.decode_heap(read, maps, {})
     check(h["chunks"][-1]["state"] == "bad" and h["summary"] is not None,
