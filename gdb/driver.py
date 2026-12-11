@@ -1137,6 +1137,11 @@ def main():
         if c == "gdb":
             ack["output"] = _console_out[0]
         wire.send(ack)
+        if ok and c in ("step", "next", "continue", "run"):
+            # a 'run' after the previous inferior exited revived it: re-arm
+            # the exited announcements, otherwise the next exit stays silent
+            # because _exited is still True from the last time round.
+            _exited = False
         if c == "gdb":
             # console commands may have changed anything: always resync the UI
             if not _console_ran[0]:

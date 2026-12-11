@@ -456,6 +456,9 @@ function onState(st) {
   const idle = linked && !st.busy && st.state !== "exited";
   ["btn-continue", "btn-step", "btn-next", "btn-break", "btn-quit"]
     .forEach(id => { $(id).disabled = !idle; });
+  // re-run stays available after the program exits: that is the usual reason
+  // to press it (gdb allows 'run' again once the inferior is gone)
+  $("btn-run").disabled = !(linked && !st.busy);
   $("auto-toggle").disabled = !idle;
   updateConInput();
   $("btn-pause").disabled = !(linked && !st.busy && st.mode === "auto");
@@ -493,6 +496,7 @@ function wireControls() {
   $("view-asm").addEventListener("click", () => setCodeView("asm"));
   setCodeView(codeView);
   $("btn-continue").onclick = () => send("continue");
+  $("btn-run").onclick = () => send("run");
   $("btn-step").onclick = () => send("step");
   $("btn-next").onclick = () => send("next");
   $("btn-break").onclick = () => {
@@ -515,6 +519,7 @@ function wireControls() {
     if (e.key === "s") send("step");
     else if (e.key === "n") send("next");
     else if (e.key === "c") send("continue");
+    else if (e.key === "r") send("run");
     else if (e.key === " ") {
       e.preventDefault();
       if (lastState && lastState.mode === "auto") send("pause");

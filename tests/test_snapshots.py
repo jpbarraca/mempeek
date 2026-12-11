@@ -585,6 +585,34 @@ def test_breakpoint_toggle():
         h.close()
 
 
+def test_rerun():
+    print("== re-run after exit ==")
+    h = Harness(os.path.join(ROOT, "bin", "demo_simple"))
+    try:
+        h.send("continue", cid="go")
+        h.until(lambda m: m.get("type") == "state" and m.get("state") == "exited",
+                timeout=30, desc="exited")
+        check(True, "program ran to exit")
+        # the Re-run button: 'run' must revive the inferior after it is gone
+        h.send("run", cid="r1")
+        ack = h.until(lambda m: m.get("type") == "ack" and m.get("id") == "r1",
+                      timeout=30, desc="run ack")
+        check(ack.get("ok") is True, "run acked ok after exit")
+        snap = h.until(lambda m: m.get("type") == "snapshot"
+                       and m.get("stop_reason") == "run", timeout=30, desc="run snapshot")
+        check(bool(snap.get("frames")), "re-run stopped at a fresh snapshot with frames")
+        st = h.until(lambda m: m.get("type") == "state" and m.get("state") == "stopped",
+                     timeout=30, desc="state stopped")
+        check(st["state"] == "stopped", "state back to stopped after re-run")
+        h.send("continue", cid="go2")
+        h.until(lambda m: m.get("type") == "state" and m.get("state") == "exited",
+                timeout=30, desc="exited again")
+        check(any(m.get("type") == "state" and m.get("state") == "exited"
+                  for m in h.msgs[-6:]), "the restarted program runs to exit again")
+    finally:
+        h.close()
+
+
 def test_demo_overflow():
     print("== demo_overflow ==")
     root = os.path.join(ROOT, "bin")
@@ -612,6 +640,7 @@ if __name__ == "__main__":
     test_breakpoint_toggle()
     test_demo_overflow()
     test_demo_recurse()
+    test_rerun()
     test_demo_simple()
     print()
     if FAILURES:

@@ -112,7 +112,8 @@ Column widths and the console/register heights are draggable and remembered.
 | ⤴ Step Over | one instruction, over calls | `n` |
 | Break | breakpoint at a symbol | — |
 | Auto / speed / ⏸ Pause | line-level self-stepping | space |
-| ↻ Re-run / ■ Quit | restart the program / end the session | — |
+| ↻ Re-run | restart the program from the start | `r` |
+| ■ Quit | end the session | — |
 
 Controls are disabled while the program is running; commands sent meanwhile are
 queued, never dropped. A reloaded page replays the latest state and output.

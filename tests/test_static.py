@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Every asset the page references must be served (HTTP 200, right type), and
-the page must declare an icon so browsers do not request a missing /favicon.ico.
+"""Every asset the page references must be served (HTTP 200, right type), the
+page must declare an icon so browsers do not request a missing /favicon.ico,
+and every control in the page must actually be wired up in app.js.
 
     python3 tests/test_static.py
 """
@@ -27,10 +28,12 @@ def check(cond, label):
 class Refs(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.refs, self.icon = [], None
+        self.refs, self.icon, self.buttons = [], None, []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        if tag == "button" and (a.get("id") or "").startswith("btn-"):
+            self.buttons.append(a["id"])
         if tag == "link" and a.get("href"):
             self.refs.append(a["href"])
             if "icon" in (a.get("rel") or ""):
@@ -67,6 +70,11 @@ def main():
         if p.icon:
             ct = urllib.request.urlopen(f"{base}/{p.icon}").headers.get("Content-Type", "")
             check(ct.startswith("image/"), f"icon served as {ct}")
+
+        print("== controls are wired ==")
+        js = urllib.request.urlopen(f"{base}/app.js").read().decode()
+        for bid in p.buttons:
+            check(f'$("{bid}")' in js, f"{bid} has a handler in app.js")
     finally:
         srv.terminate()
         srv.wait(timeout=5)
