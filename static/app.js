@@ -676,6 +676,7 @@ function renderHeap(snap, prev) {
   secs.push(infoSection("arena",
     kv("heap", `${hp.range[0]} – ${hp.range[1]}`),
     kv("arena", hp.arena || "not found"),
+    kv("layout", hp.layout === "v2" ? "glibc ≥ 2.43" : "glibc ≤ 2.42"),
     kv("top", hp.top ? `${hp.top.addr}  size ${hsz(hp.top.size)}` : "—"),
     kv("in use", `${sm.inuse_bytes || 0} bytes`),
     kv("free", `${sm.free_bytes || 0} bytes`),
@@ -691,6 +692,33 @@ function renderHeap(snap, prev) {
   secs.push(group("unsorted", bins.unsorted, () => "unsorted"));
   secs.push(group("small bins", bins.small, (b) => hsz(b.size)));
   secs.push(group("large bins", bins.large, () => "large"));
+  // thread arenas: one info block each (segments, top, tcache, bins)
+  (hp.arenas || []).forEach((v, i) => {
+    const vs = v.summary || {};
+    const segs = (v.segments || []).map((s) => `${s[0]} – ${s[1]}`).join(", ");
+    secs.push(infoSection(`thread arena ${i + 1}`,
+      kv("arena", v.arena || "—"),
+      kv("layout", v.layout === "v2" ? "glibc ≥ 2.43" : "glibc ≤ 2.42"),
+      kv("segments", segs || "—"),
+      kv("top", v.top ? `${v.top.addr}  size ${hsz(v.top.size)}` : "—"),
+      kv("in use", `${vs.inuse_bytes || 0} bytes`),
+      kv("free", `${vs.free_bytes || 0} bytes`),
+      kv("chunks", String(vs.chunks || 0) + (vs.truncated ? " (truncated)" : ""))));
+    const vtc = v.tcache || [];
+    if (vtc.length)
+      secs.push(infoSection(`arena ${i + 1} tcache`,
+        ...vtc.map((b) => chain(`${hsz(b.size)} ×${b.count}`, b.chunks))));
+    const vb = v.bins || {};
+    const vgroup = (title, lst, labelOf) => lst && lst.length
+      ? infoSection(`arena ${i + 1} ${title}`,
+          ...lst.map((b) => chain(labelOf(b), b.chunks)))
+      : null;
+    [vgroup("fastbins", vb.fast, (b) => hsz(b.size)),
+     vgroup("unsorted", vb.unsorted, () => "unsorted"),
+     vgroup("small bins", vb.small, (b) => hsz(b.size)),
+     vgroup("large bins", vb.large, () => "large")]
+      .filter(Boolean).forEach((s) => secs.push(s));
+  });
   info.replaceChildren(...secs);
 }
 

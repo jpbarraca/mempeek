@@ -35,7 +35,7 @@ def glibc_modern():
 
 def build():
     os.makedirs(os.path.join(ROOT, "bin"), exist_ok=True)
-    for name in ("demo_heap", "demo_uaf", "demo_heap_overflow"):
+    for name in ("demo_heap", "demo_uaf", "demo_heap_overflow", "demo_threads"):
         subprocess.run(["gcc", "-g", "-O0", "-fno-omit-frame-pointer", "-w",
                         os.path.join(ROOT, "tests", name + ".c"),
                         "-o", os.path.join(ROOT, "bin", name)], check=True)
@@ -158,6 +158,70 @@ def test_decoder():
     check(h["note"] is None and st == ["inuse", "remainder", "top"],
           "last_remainder tags the freed chunk: %s" % st)
 
+    # multi-arena: a thread arena embedded in its first anonymous mmap
+    # segment (heap_info header, then the malloc_state), linked off
+    # main_arena.next; two chunks in it, one freed via a cleared prev_inuse
+    seg_lo, seg_sz = 0x7fa000000000, 0x4000
+    ta = seg_lo + heapdecode.HEAP_HDR             # embedded thread arena
+    ta_top = seg_lo + 0xBD0                       # after A (0x100) and B (0x200)
+    t_img = bytearray(seg_sz)
+    struct.pack_into("<QQQ", t_img, 0, ta, 0, seg_sz)   # heap_info
+    t_off = ta - seg_lo
+    struct.pack_into("<Q", t_img, t_off + heapdecode.ARENA_TOP, ta_top)
+    struct.pack_into("<Q", t_img, t_off + heapdecode.ARENA_TOP
+                     + heapdecode.ARENA_NEXT, 0)         # end of chain
+    struct.pack_into("<QQ", t_img, 0x8D0, 0, 0x101)      # chunk A
+    struct.pack_into("<QQ", t_img, 0x9D0, 0, 0x201)      # chunk B
+    struct.pack_into("<QQ", t_img, 0xBD0, 0, seg_sz - 0xBD0)  # top, pi clear
+    t_head = t_off + heapdecode.ARENA_TOP + 0x10         # empty thread bins
+    for i in range(heapdecode.NBINS - 1):
+        here = t_head + i * 0x10
+        bh = ta + heapdecode.ARENA_TOP + i * 0x10
+        struct.pack_into("<Q", t_img, here + 0x10, bh)
+        struct.pack_into("<Q", t_img, here + 0x18, bh)
+    # fake main arena: top points at the [heap] top, next names the thread arena
+    lib_lo = 0x7f1000000000
+    m_img = bytearray(0x1000)
+    m_head = lib_lo + heapdecode.ARENA_TOP
+    struct.pack_into("<Q", m_img, heapdecode.ARENA_TOP, HEAP_LO + 0x20)
+    struct.pack_into("<Q", m_img, heapdecode.ARENA_TOP
+                     + heapdecode.ARENA_NEXT, ta)
+    for i in range(4):                            # empty bins: fd = bk = head
+        here = m_head + i * 0x10 - lib_lo
+        struct.pack_into("<Q", m_img, here + 0x10, m_head + i * 0x10)
+        struct.pack_into("<Q", m_img, here + 0x18, m_head + i * 0x10)
+
+    def read3(addr, n):
+        if lib_lo <= addr and addr + n <= lib_lo + 0x1000:
+            return m_img[addr - lib_lo:addr - lib_lo + n]
+        if seg_lo <= addr and addr + n <= seg_lo + seg_sz:
+            return t_img[addr - seg_lo:addr - seg_lo + n]
+        return read(addr, n)
+
+    maps3 = ("%x-%x rw-p 00000000 00:00 0 /usr/lib/libc.so.6\n" %
+             (lib_lo, lib_lo + 0x1000))
+    maps3 += "%x-%x rw-p 00000000 00:00 0\n" % (seg_lo, seg_lo + seg_sz)
+    maps3 += maps
+    read, maps, hi = fake([(0x20, 1), (0x1000 - 0x20, 1)])
+    h = heapdecode.decode_heap(read3, maps3, {})
+    check(h["note"] is None, "multi-arena: main heap still decodes (%s)"
+          % h["note"])
+    check(len(h["arenas"]) == 1, "multi-arena: one thread arena found: %s"
+          % [v.get("arena") for v in h["arenas"]])
+    if h["arenas"]:
+        v = h["arenas"][0]
+        st = [c["state"] for c in v["chunks"]]
+        check(v["arena"] == hex(ta) and v["layout"] == "v1",
+              "thread arena identified: %s %s" % (v["arena"], v["layout"]))
+        check(st == ["inuse", "free", "top"],
+              "thread arena chunk states: %s" % st)
+        check(v["top"] and v["top"]["addr"] == hex(ta_top)
+              and v["top"]["size"] == seg_sz - 0xBD0,
+              "thread arena top located: %s" % v["top"])
+        sm = v["summary"]
+        check(sm["inuse_bytes"] == 0x100 and sm["free_bytes"] == 0x200,
+              "thread arena summary: %s" % sm)
+
     read, maps, hi = fake([(0x290, 1), (0x20, 1)], {HEAP_LO + 0x290 + 8: 0})
     h = heapdecode.decode_heap(read, maps, {})
     check(h["chunks"][-1]["state"] == "bad" and h["summary"] is not None,
@@ -248,6 +312,37 @@ def stop_at(h, symbol):
     return h.until(lambda m: m.get("type") == "snapshot"
                    and m.get("stop_reason") == "breakpoint"
                    and m["frames"][0]["func"] == symbol, desc="stop at " + symbol)
+
+
+def test_live_threads():
+    print("== heap capture, thread arenas (demo_threads) ==")
+    h = Harness(os.path.join(ROOT, "bin", "demo_threads"))
+    try:
+        h.send("heapview", {"on": True}, cid="hv")
+        h.until(lambda m: m.get("type") == "ack" and m.get("id") == "hv",
+                desc="ack")
+        snap = stop_at(h, "after_threads")
+        hp = snap["heap"]
+        check(hp.get("note") is None and hp.get("arena") is not None,
+              "main arena located (%s)" % hp.get("note"))
+        arenas = hp.get("arenas", [])
+        check(len(arenas) == 3, "3 thread arenas off main_arena.next: %d"
+              % len(arenas))
+        for v in arenas:
+            check(v["arena"] and v["layout"] in ("v1", "v2") and v["top"],
+                  "thread arena %s: layout %s, top found"
+                  % (v.get("arena"), v.get("layout")))
+            states = [c["state"] for c in v["chunks"]]
+            check("tcache-struct" in states or v["layout"] == "v2",
+                  "thread arena %s has its tcache struct: %s"
+                  % (v.get("arena"), states))
+        # each worker freed exactly one chunk into its own tcache
+        per = sorted(sum(len(b["chunks"]) for b in v["tcache"])
+                     for v in arenas)
+        check(per == [1, 1, 1], "one freed chunk in each thread's tcache: %s"
+              % per)
+    finally:
+        h.close()
 
 
 def referrers(chunk):
@@ -378,6 +473,7 @@ if __name__ == "__main__":
     build()
     test_decoder()
     test_live()
+    test_live_threads()
     test_uaf()
     test_double_free()
     test_fastbin_dup()
